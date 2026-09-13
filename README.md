@@ -9,6 +9,9 @@ A Node.js WebRTC signaling server and demo client that simulates subway radio be
 - Push-to-talk arbitration with queueing (single active transmitter).
 - Long transmissions can be interrupted once the holder has blocked the line for
   `PTT_INTERRUPT_SECONDS` (default 35, `0` disables).
+- Mashing the key is caught and cooled down: five keyings under 0.5s inside a 3s
+  window puts that operator off the radio for `PTT_SPAM_COOLDOWN_SECONDS`
+  (default 10, `0` disables). Dispatchers set it per room, up to 5 minutes.
 - Two roles: `operator` and `tower`.
 - Server-generated user names.
 - Mobile-friendly PTT behavior and walkie-talkie style audio processing.

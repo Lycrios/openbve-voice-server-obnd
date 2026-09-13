@@ -14,6 +14,7 @@ const {
     pbkdf2Sync,
 } = require("crypto");
 const Database = require("better-sqlite3");
+const pttSpam = require("./pttSpam");
 
 const PORT = Number(process.env.PORT) || 8080;
 const HTTPS_ENABLED = String(process.env.HTTPS || "").toLowerCase() === "true";
@@ -75,6 +76,17 @@ const PTT_INTERRUPT_SECONDS = (() => {
         return 35;
     }
     return raw;
+})();
+
+// How long somebody is kept off the radio after the server catches them spamming
+// the key. Dispatchers set this per room; this is only the value a room starts
+// with. 0 disables the protection for a deployment that does not want it.
+const PTT_SPAM_COOLDOWN_SECONDS = (() => {
+    const raw = Number(process.env.PTT_SPAM_COOLDOWN_SECONDS);
+    if (!Number.isFinite(raw) || raw < 0) {
+        return pttSpam.DEFAULT_COOLDOWN_SECONDS;
+    }
+    return pttSpam.clampCooldownSeconds(raw);
 })();
 
 // How often to ping every connected socket.
@@ -2516,6 +2528,156 @@ function interruptSeconds(room) {
 }
 
 /**
+ * Seconds somebody is held off the radio after being caught spamming the key,
+ * dispatcher-adjustable per room. 0 switches the protection off.
+ *
+ * Unlike the interrupt window, 0 here is a setting and not an absence: a room
+ * that has never been configured takes the deployment default, and a room a
+ * dispatcher has deliberately set to 0 takes 0. That is why the room field is
+ * left undefined until somebody sets it, rather than defaulting to a number.
+ */
+function pttCooldownSeconds(room) {
+    return pttSpam.resolveCooldownSeconds(
+        room ? room.pttCooldownSeconds : undefined,
+        PTT_SPAM_COOLDOWN_SECONDS,
+    );
+}
+
+/** The client's spam record, created on first use. */
+function spamStateFor(client) {
+    if (!client.spam) client.spam = pttSpam.createSpamState();
+    return client.spam;
+}
+
+/**
+ * Cooldowns being served, by the same stable identity a standing mute uses.
+ *
+ * Held on the room rather than on the socket because a cooldown is a penalty on
+ * a person, and one that can be shed by reconnecting is not a penalty -- a
+ * dispatcher who sets five minutes means five minutes, not "until they alt-tab".
+ * The same reasoning already governs standing mutes and assigned TIDs here.
+ *
+ * The run of short keyings is deliberately *not* carried across: rejoining to
+ * clear four taps costs far more than the taps are worth, and a record of
+ * somebody's near-misses is not worth keeping between sessions.
+ */
+function roomPttCooldowns(room) {
+    if (!room.pttCooldowns) room.pttCooldowns = new Map();
+    return room.pttCooldowns;
+}
+
+/// Re-applies a cooldown that is still running to a client that has just joined.
+function applyStandingCooldown(room, client) {
+    const key = muteKey(client);
+    if (!key) return;
+    const cooldowns = roomPttCooldowns(room);
+    const until = cooldowns.get(key) || 0;
+    if (until > Date.now()) {
+        spamStateFor(client).cooldownUntil = until;
+    } else if (until) {
+        cooldowns.delete(key);
+    }
+}
+
+/// Records a cooldown against the identity, and sweeps the ones that have run out.
+function rememberCooldown(room, client, until) {
+    const cooldowns = roomPttCooldowns(room);
+    const now = Date.now();
+    for (const [key, ends] of cooldowns) {
+        if (ends <= now) cooldowns.delete(key);
+    }
+    const key = muteKey(client);
+    if (key) cooldowns.set(key, until);
+}
+
+/**
+ * Notes the key coming up and applies the cooldown if that release completed a
+ * run of spam.
+ *
+ * The run is only ever detected on a release, because a keying's length is not
+ * known until it ends -- which means the keying that trips it has already been
+ * heard. That is inherent: the rule counts five taps, so five taps happen. What
+ * the cooldown stops is the sixth and everything after it.
+ */
+function notePttReleaseForSpam(room, client) {
+    const state = spamStateFor(client);
+    const result = pttSpam.notePttReleased(state, Date.now());
+    if (!result.spam) return;
+
+    const seconds = pttCooldownSeconds(room);
+    if (seconds <= 0) return;
+
+    pttSpam.startCooldown(state, Date.now(), seconds);
+    // So it cannot be shed by reconnecting.
+    rememberCooldown(room, client, state.cooldownUntil);
+
+    send(client.ws, {
+        type: "ptt-cooldown",
+        payload: {
+            seconds,
+            until: state.cooldownUntil,
+            reason: "spam",
+        },
+    });
+
+    // Dispatchers own the setting, so they are the ones who need to see it fire --
+    // otherwise the only evidence a number is too low or too high is somebody
+    // complaining. Operators are not told about each other's cooldowns.
+    for (const memberId of room.clients) {
+        const member = clientsById.get(memberId);
+        if (!member || member.id === client.id) continue;
+        if (!isRadioAdmin(member)) continue;
+        send(member.ws, {
+            type: "ptt-spam-detected",
+            payload: {
+                id: client.id,
+                name: client.name,
+                channel: client.channel,
+                seconds,
+            },
+        });
+    }
+}
+
+/// Sets the room's spam cooldown. Dispatchers only; 0 switches it off.
+function setPttCooldownSeconds(room, client, payload) {
+    if (!isRadioAdmin(client)) {
+        send(client.ws, {
+            type: "error",
+            payload: { message: "Only dispatchers can set the spam cooldown." },
+        });
+        return;
+    }
+    const seconds = Number(payload.seconds);
+    // 0 is allowed here and nowhere else in this file: it is how a dispatcher
+    // turns the protection off.
+    if (!Number.isFinite(seconds) || seconds < 0) {
+        send(client.ws, {
+            type: "error",
+            payload: { message: "Spam cooldown must be a number of seconds." },
+        });
+        return;
+    }
+    if (seconds > pttSpam.MAX_COOLDOWN_SECONDS) {
+        send(client.ws, {
+            type: "error",
+            payload: {
+                message:
+                    "Spam cooldown cannot be longer than " +
+                    pttSpam.MAX_COOLDOWN_SECONDS / 60 +
+                    " minutes.",
+            },
+        });
+        return;
+    }
+    room.pttCooldownSeconds = pttSpam.clampCooldownSeconds(seconds);
+    broadcastRoom(room, {
+        type: "ptt-cooldown-seconds",
+        payload: { seconds: pttCooldownSeconds(room) },
+    });
+}
+
+/**
  * Every channel a client's transmission should go out on.
  *
  * Ordinarily just the one they are standing on. A dispatcher may add others, or
@@ -3654,6 +3816,8 @@ wss.on("connection", (ws, req) => {
 
             // A mute the dispatchers set earlier follows them back in.
             applyStandingMute(room, client);
+            // As does a spam cooldown still being served.
+            applyStandingCooldown(room, client);
             // As does a TID they assigned -- applied after the join payload has
             // been read, so a reconnect cannot be used to shed it.
             applyAssignedTrainId(room, client);
@@ -3704,6 +3868,7 @@ wss.on("connection", (ws, req) => {
                     isRadioAdmin: isRadioAdmin(client),
                     emergencyToneSeconds: emergencyToneSeconds(room),
                     interruptSeconds: interruptSeconds(room),
+                    pttCooldownSeconds: pttCooldownSeconds(room),
                     // So a client joining mid-emergency is alarmed straight away.
                     emergency: room.emergency
                         ? {
@@ -3719,6 +3884,23 @@ wss.on("connection", (ws, req) => {
                         : { active: false },
                 },
             });
+
+            // A cooldown carried in from a previous session: say how much is
+            // left, or the radio simply refuses the key with no reason given.
+            const carriedCooldownMs = pttSpam.cooldownRemainingMs(
+                spamStateFor(client),
+                Date.now(),
+            );
+            if (carriedCooldownMs > 0) {
+                send(ws, {
+                    type: "ptt-cooldown",
+                    payload: {
+                        seconds: Math.ceil(carriedCooldownMs / 1000),
+                        until: spamStateFor(client).cooldownUntil,
+                        reason: "spam",
+                    },
+                });
+            }
 
             broadcastRoom(
                 room,
@@ -3960,6 +4142,11 @@ wss.on("connection", (ws, req) => {
             return;
         }
 
+        if (type === "set-ptt-cooldown-seconds") {
+            setPttCooldownSeconds(room, client, payload);
+            return;
+        }
+
         if (type === "emergency-acknowledge") {
             acknowledgeEmergency(room, client);
             return;
@@ -4022,8 +4209,33 @@ wss.on("connection", (ws, req) => {
         }
 
         if (type === "ptt-request") {
+            // Ahead of everything, private calls included. A cooldown is "off the
+            // radio", and a call is the radio: the same key-up tones fire on the
+            // other party's set, so leaving calls open would leave the spammer a
+            // way to carry on -- ring somebody and mash the key at them. This is
+            // where it parts company with a dispatcher's mute, which does exempt
+            // calls, and for a reason that does not apply here: a mute is meant to
+            // keep the muted operator reachable one-to-one. Nobody needs to keep
+            // this one keying.
+            const coolingMs = pttSpam.cooldownRemainingMs(
+                spamStateFor(client),
+                Date.now(),
+            );
+            if (coolingMs > 0) {
+                send(client.ws, {
+                    type: "ptt-denied",
+                    payload: {
+                        channel: getCall(client) ? "private" : client.channel || DEFAULT_CHANNEL,
+                        reason: "spam-cooldown",
+                        seconds: Math.ceil(coolingMs / 1000),
+                    },
+                });
+                return;
+            }
+
             // On a private call the key is arbitrated within the call, not the channel.
             if (privateCallPtt(client, true)) {
+                pttSpam.notePttPressed(spamStateFor(client), Date.now());
                 return;
             }
             if (client.rank === "t1") {
@@ -4036,6 +4248,9 @@ wss.on("connection", (ws, req) => {
                 });
                 return;
             }
+
+            pttSpam.notePttPressed(spamStateFor(client), Date.now());
+
             const requestedChannel = capChannel(
                 payload.channel || client.channel || DEFAULT_CHANNEL,
                 client.rank,
@@ -4096,6 +4311,11 @@ wss.on("connection", (ws, req) => {
         }
 
         if (type === "ptt-release") {
+            // Measured before the call branch and before the channels, because it
+            // is one press of one key either way: counting a multi-channel
+            // broadcast five times would have a dispatcher trip the protection by
+            // doing their job, and skipping calls would leave a way to spam.
+            notePttReleaseForSpam(room, client);
             if (privateCallPtt(client, false)) {
                 return;
             }
