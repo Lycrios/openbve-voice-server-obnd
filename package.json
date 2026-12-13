@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node test/pttSpam.test.js",
+    "test": "node test/pttSpam.test.js && node test/lanes.test.js",
     "test:e2e": "node test/spam.e2e.js"
   },
   "engines": {

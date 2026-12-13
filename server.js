@@ -212,7 +212,10 @@ const authRateLimit = new Map();
 const wsRateLimit = new Map();
 
 // ── SQLite setup ──────────────────────────────────────────────
-const DB_PATH = path.join(__dirname, "data.db");
+// DB_PATH lets tests run against a scratch database; the default is unchanged.
+const DB_PATH = process.env.DB_PATH
+    ? path.resolve(process.env.DB_PATH)
+    : path.join(__dirname, "data.db");
 const db = new Database(DB_PATH);
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = ON");
@@ -1355,6 +1358,8 @@ function getClientSummary(member) {
         // somebody did.
         mutedBy: member.muted ? member.mutedByName || "" : "",
         degraded: Boolean(member.degraded),
+        // OBND: where the radio TX comes from (onboard CCP or handheld).
+        txSource: member.txSource || null,
     };
 }
 
@@ -1373,6 +1378,7 @@ function getLiveClientSummary(client) {
         mutedChannels: [...(client.mutedChannels || [])],
         mutedBy: isMutedHere(client) ? client.mutedByName || "" : "",
         degraded: Boolean(client.degraded),
+        txSource: client.txSource || null,
     };
 }
 
@@ -1557,6 +1563,8 @@ function pushChannelSnapshot(room, channelName) {
 }
 
 function pushTxState(room, speakerId, channelName, active) {
+    const speaker = clientsById.get(speakerId);
+    const txSource = (speaker && speaker.txSource) || null;
     for (const listenerId of room.clients) {
         const listener = clientsById.get(listenerId);
         if (!listener) {
@@ -1571,6 +1579,7 @@ function pushTxState(room, speakerId, channelName, active) {
                 active: active && isOnChannel,
                 speakerId,
                 channel: channelName,
+                txSource,
             },
         });
     }
@@ -3575,6 +3584,223 @@ for (const r of stmts.getRooms.all()) {
     }
 }
 
+// ── Lanes, radio tap and TX source (OBND U21) ──────────────────────────────
+// Lanes carry OBND train audio (PA, crew intercom, radio-to-PA) on the same
+// socket as the radio. The OBND server decides who talks and who listens; this
+// server only carries frames between the clients that opened and subscribed to
+// a lane. A lane frame starts with the magic "OBL1" and the int32 (little-
+// endian) stream id; any other binary frame is radio audio, exactly as before.
+
+const LANE_MAGIC = Buffer.from([0x4f, 0x42, 0x4c, 0x31]);
+const LANE_HEADER_BYTES = 8;
+const LANE_MAX_FRAME_BYTES = 8192;
+const LANE_MAX_OPEN_PER_CLIENT = 2;
+const LANE_MAX_SUBSCRIPTIONS = 32;
+const LANE_KEY_MAX_CHARS = 64;
+const LANE_KINDS = new Set(["pa", "ics", "radtopa"]);
+const TX_SOURCE_KINDS = new Set(["ccp", "handheld"]);
+const TX_SOURCE_FIELDS = ["run", "trainType", "role", "car", "cab", "panelId", "where"];
+const TX_SOURCE_MAX_CHARS = 64;
+const VOICE_FEATURES = ["lanes", "tx-source", "radio-tap"];
+
+/** laneKey → Set of subscribed clients. */
+const laneSubscribers = new Map();
+/** streamId → { owner, laneKey, lane } for every open lane stream. */
+const laneStreams = new Map();
+/** Clients with a radio tap on. */
+const radioTaps = new Set();
+
+/** Returns the stream id when the frame carries the lane magic, else null. */
+function laneStreamIdOf(raw) {
+    if (!Buffer.isBuffer(raw) || raw.length < LANE_HEADER_BYTES) return null;
+    if (
+        raw[0] !== LANE_MAGIC[0] ||
+        raw[1] !== LANE_MAGIC[1] ||
+        raw[2] !== LANE_MAGIC[2] ||
+        raw[3] !== LANE_MAGIC[3]
+    ) {
+        return null;
+    }
+    return raw.readInt32LE(4);
+}
+
+function validLaneKey(value) {
+    return (
+        typeof value === "string" &&
+        value.length > 0 &&
+        value.length <= LANE_KEY_MAX_CHARS
+    );
+}
+
+function validStreamId(value) {
+    return Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
+}
+
+function sendLaneSubscribers(laneKey, data, exceptClientId, binary) {
+    const subs = laneSubscribers.get(laneKey);
+    if (!subs) return;
+    for (const listener of subs) {
+        if (listener.id === exceptClientId) continue;
+        if (!listener.ws || listener.ws.readyState !== WebSocket.OPEN) continue;
+        if (binary) listener.ws.send(data, { binary: true });
+        else send(listener.ws, data);
+    }
+}
+
+/** Relays one lane frame. Oversized frames and frames for a stream the sender does not own are dropped. */
+function relayLaneFrame(client, raw, streamId) {
+    if (raw.length > LANE_MAX_FRAME_BYTES) return;
+    const stream = laneStreams.get(streamId);
+    if (!stream || stream.owner !== client) return;
+    sendLaneSubscribers(stream.laneKey, raw, client.id, true);
+}
+
+function closeLaneStream(client, streamId) {
+    const stream = laneStreams.get(streamId);
+    if (!stream || stream.owner !== client) return false;
+    laneStreams.delete(streamId);
+    if (client.lanes) client.lanes.delete(streamId);
+    sendLaneSubscribers(
+        stream.laneKey,
+        { type: "lane-closed", payload: { streamId, laneKey: stream.laneKey } },
+        client.id,
+        false,
+    );
+    return true;
+}
+
+function setLaneSubscriptions(client, keys) {
+    if (!client.laneSubs) client.laneSubs = new Set();
+    for (const key of client.laneSubs) {
+        const subs = laneSubscribers.get(key);
+        if (subs) {
+            subs.delete(client);
+            if (subs.size === 0) laneSubscribers.delete(key);
+        }
+    }
+    client.laneSubs = new Set();
+    for (const key of keys) {
+        if (client.laneSubs.size >= LANE_MAX_SUBSCRIPTIONS) break;
+        if (!validLaneKey(key) || client.laneSubs.has(key)) continue;
+        client.laneSubs.add(key);
+        let subs = laneSubscribers.get(key);
+        if (!subs) {
+            subs = new Set();
+            laneSubscribers.set(key, subs);
+        }
+        subs.add(client);
+    }
+}
+
+/** Everything lane-related a client owns goes when its socket goes. */
+function dropClientLanes(client) {
+    for (const streamId of [...(client.lanes ? client.lanes.keys() : [])]) {
+        closeLaneStream(client, streamId);
+    }
+    setLaneSubscriptions(client, []);
+    client.radioTap = null;
+    radioTaps.delete(client);
+}
+
+/** Forwards a radio frame relayed on `channels` to every tap on one of them. */
+function feedRadioTaps(sender, raw, channels) {
+    if (radioTaps.size === 0) return;
+    for (const tapper of radioTaps) {
+        const tap = tapper.radioTap;
+        if (!tap || !channels.has(tap.channel)) continue;
+        if (raw.length + LANE_HEADER_BYTES > LANE_MAX_FRAME_BYTES) continue;
+        const header = Buffer.alloc(LANE_HEADER_BYTES);
+        LANE_MAGIC.copy(header, 0);
+        header.writeInt32LE(tap.tapId, 4);
+        sendLaneSubscribers(tap.laneKey, Buffer.concat([header, raw]), sender.id, true);
+    }
+}
+
+/** A cleaned copy of a client's TX source, or null when it is not valid. */
+function cleanTxSource(source) {
+    if (!source || typeof source !== "object") return null;
+    const kind = String(source.kind || "");
+    if (!TX_SOURCE_KINDS.has(kind)) return null;
+    const out = { kind };
+    for (const field of TX_SOURCE_FIELDS) {
+        const v = source[field];
+        if (typeof v === "string") out[field] = v.slice(0, TX_SOURCE_MAX_CHARS);
+        else if (typeof v === "number" && Number.isFinite(v)) out[field] = String(v).slice(0, TX_SOURCE_MAX_CHARS);
+    }
+    return out;
+}
+
+/** Handles the lane, tap and TX-source messages. Returns true when it took the message. */
+function handleLaneMessage(room, client, type, payload) {
+    if (type === "lane-open") {
+        const streamId = payload.streamId;
+        const laneKey = payload.laneKey;
+        const lane = String(payload.lane || "");
+        if (!validStreamId(streamId) || !validLaneKey(laneKey) || !LANE_KINDS.has(lane)) {
+            send(client.ws, { type: "lane-error", payload: { streamId, message: "Invalid lane-open." } });
+            return true;
+        }
+        if (!client.lanes) client.lanes = new Map();
+        const existing = laneStreams.get(streamId);
+        if (existing && existing.owner !== client) {
+            send(client.ws, { type: "lane-error", payload: { streamId, message: "Stream id in use." } });
+            return true;
+        }
+        if (!client.lanes.has(streamId) && client.lanes.size >= LANE_MAX_OPEN_PER_CLIENT) {
+            send(client.ws, { type: "lane-error", payload: { streamId, message: "Too many open lanes." } });
+            return true;
+        }
+        client.lanes.set(streamId, laneKey);
+        laneStreams.set(streamId, { owner: client, laneKey, lane });
+        send(client.ws, { type: "lane-opened", payload: { streamId, laneKey, lane } });
+        return true;
+    }
+    if (type === "lane-close") {
+        closeLaneStream(client, payload.streamId);
+        return true;
+    }
+    if (type === "lane-subscribe") {
+        const keys = Array.isArray(payload.keys) ? payload.keys : [];
+        setLaneSubscriptions(client, keys);
+        return true;
+    }
+    if (type === "radio-tap") {
+        if (!payload.on) {
+            client.radioTap = null;
+            radioTaps.delete(client);
+            return true;
+        }
+        const channel = String(payload.channel || "").toLowerCase();
+        const tapId = payload.tapId;
+        if (
+            !validStreamId(tapId) ||
+            !validLaneKey(payload.laneKey) ||
+            !channelExists(channel) ||
+            capChannel(channel, client.rank) !== channel
+        ) {
+            send(client.ws, { type: "lane-error", payload: { tapId, message: "Invalid radio-tap." } });
+            return true;
+        }
+        // One tap per client: a new one replaces the old.
+        client.radioTap = { tapId, channel, laneKey: payload.laneKey };
+        radioTaps.add(client);
+        return true;
+    }
+    if (type === "set-tx-source") {
+        const cleaned = payload.source == null ? null : cleanTxSource(payload.source);
+        if (payload.source != null && !cleaned) {
+            send(client.ws, { type: "error", payload: { message: "Invalid tx source." } });
+            return true;
+        }
+        client.txSource = cleaned;
+        const member = room.members.get(client.id);
+        if (member) member.txSource = cleaned;
+        broadcastMemberUpdate(room, client.id);
+        return true;
+    }
+    return false;
+}
+
 wss.on("connection", (ws, req) => {
     const client = {
         id: randomUUID(),
@@ -3626,6 +3852,14 @@ wss.on("connection", (ws, req) => {
     ws.on("message", (raw, isBinary) => {
         // Binary = PCM audio frame from the current PTT holder → relay to channel peers
         if (isBinary) {
+            // OBND lane frames first, before the private-call branch: a player on a
+            // private radio call may still talk on the PA or intercom. Lane frames
+            // never count towards PTT spam.
+            const laneStreamId = laneStreamIdOf(raw);
+            if (laneStreamId !== null) {
+                relayLaneFrame(client, raw, laneStreamId);
+                return;
+            }
             // On a private call the audio goes to the other party and nowhere else.
             const call = getCall(client);
             if (call && call.active) {
@@ -3683,6 +3917,7 @@ wss.on("connection", (ws, req) => {
                             }
                             listener.ws.send(raw, { binary: true });
                         }
+                        feedRadioTaps(client, raw, audience);
                     }
                 }
             }
@@ -3860,6 +4095,8 @@ wss.on("connection", (ws, req) => {
                     roomId,
                     roomName: room.name,
                     rank,
+                    // OBND: what this server can carry beyond the radio.
+                    features: VOICE_FEATURES,
                     isAdmin: rank === "admin",
                     isMod: rank === "mod",
                     isT1: rank === "t1",
@@ -3928,6 +4165,10 @@ wss.on("connection", (ws, req) => {
 
         const room = rooms.get(client.roomId);
         if (!room) {
+            return;
+        }
+
+        if (handleLaneMessage(room, client, type, payload)) {
             return;
         }
 
@@ -4333,6 +4574,7 @@ wss.on("connection", (ws, req) => {
     });
 
     ws.on("close", () => {
+        dropClientLanes(client);
         if (!client.roomId) {
             return;
         }

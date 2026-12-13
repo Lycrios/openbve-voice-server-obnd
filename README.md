@@ -196,6 +196,53 @@ WebSocket message types used by the client:
 - `tx-state`
 - `channel-state`
 
+### OBND lanes, radio tap and TX source
+
+Added for OBND trains (PA, crew intercom, radio to PA). All of it is optional:
+old clients and old frames behave exactly as before.
+
+- `joined.features` lists `["lanes", "tx-source", "radio-tap"]`. A game that
+  does not see `lanes` keeps the radio and plays no live PA or intercom.
+- `lane-open {streamId, lane, laneKey}`: `lane` is `pa`, `ics` or `radtopa`;
+  `streamId` an int32 issued by the OBND server; `laneKey` (at most 64 chars) is
+  `<OBND session key hex>/<streamId>`. At most 2 open streams per client.
+  Answered with `lane-opened`, or `lane-error {message}`.
+- `lane-close {streamId}`. A client's streams also close when its socket
+  closes. Either way subscribers get `lane-closed {streamId, laneKey}`.
+- `lane-subscribe {keys: [...]}` replaces the client's subscription set (at
+  most 32 keys).
+- Binary lane frames: the 4 bytes `OBL1` (`4F 42 4C 31`), the int32 stream id
+  (little-endian), then 16 kHz 16-bit mono PCM. They are relayed unchanged to
+  every subscriber of that stream's laneKey, never back to the sender. The
+  magic is checked first in the binary handler, before the private-call
+  branch. Frames over 8 KiB or for a stream the sender did not open are
+  dropped; lane frames never count towards PTT spam. Any other binary frame
+  takes the radio path, unchanged.
+- `radio-tap {tapId, channel, laneKey, on}`: while on, every radio frame relayed
+  on `channel` is also sent, wrapped with the magic and `tapId`, to laneKey's
+  subscribers. One tap per client, only on a channel the client may listen
+  to, removed when the client disconnects.
+- `set-tx-source {source}`: `source` is `null` or `{kind: "ccp"|"handheld",
+  run, trainType, role, car, cab, panelId, where}` (strings, at most 64
+  chars; other fields dropped). Shown as `txSource` in `tx-state`, in the
+  member summaries (`joined.peers`, `peer-joined`, `peer-updated`) and in live
+  client summaries.
+
+The OBND server decides who may talk and listen; this server trusts clients
+for subscriptions, as it does for the radio.
+
+### DB_PATH
+
+`DB_PATH` (environment) sets the SQLite file; the default is `data.db` beside
+`server.js`, unchanged. Tests use it to keep a scratch database:
+
+    LANES_TEST_DIR=<scratch folder> VS_PORT=65113 node test/lanes.test.js
+
+`test/lanes.test.js` starts its own server with the working folder
+`LANES_TEST_DIR` (it refuses to run when a `.env` is there, because dotenv
+reads `.env` from the working folder) and `DB_PATH=<LANES_TEST_DIR>/data.db`.
+`npm test` runs `test/pttSpam.test.js` and `test/lanes.test.js`.
+
 ## Notes for production
 
 - Add TURN (coturn) for NAT traversal.
